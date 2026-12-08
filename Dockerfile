@@ -1,6 +1,22 @@
 # syntax=docker/dockerfile:1
 
 ARG BASE_IMAGE_VERSION=latest
+ARG WHEEL_STAGE=release-wheel
+
+FROM scratch AS release-wheel
+COPY dist/ /dist/
+
+# For a local source build, pass --build-arg WHEEL_STAGE=source-wheel.
+FROM --platform=$BUILDPLATFORM python:3.14-slim AS source-wheel
+WORKDIR /src
+COPY pyproject.toml setup.cfg MANIFEST.in README.md LICENSE NOTICE ./
+COPY --exclude=helpers/app_secrets.json music_assistant/ music_assistant/
+ARG MASS_VERSION=0.0.0
+RUN sed -i "s/^version = \"0.0.0\"$/version = \"${MASS_VERSION}\"/" pyproject.toml \
+    && python -m pip wheel --no-deps --wheel-dir /dist .
+
+FROM ${WHEEL_STAGE} AS wheel
+
 FROM --platform=$BUILDPLATFORM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION AS cliairplay-download
 
 # Bump the version and checksum-manifest hash together.
@@ -38,7 +54,6 @@ COPY --from=cliairplay-download /cliairplay /cliairplay
 FROM ghcr.io/music-assistant/base:$BASE_IMAGE_VERSION AS builder
 ARG TARGETARCH
 
-ADD dist dist
 COPY requirements_all.txt .
 
 # miniaudio has no Linux arm64 wheels, so pyatv requires a source build there.
@@ -84,8 +99,9 @@ RUN REQUIRED_VERSION=$($VIRTUAL_ENV/bin/python -c "import importlib.metadata; pr
     fi && \
     uv pip install --force-reinstall --no-deps /usr/local/share/pyav-wheels/av*.whl
 
-# Install Music Assistant from prebuilt wheel
-ARG MASS_VERSION
+# Install the selected wheel after dependencies so source edits reuse that layer.
+COPY --from=wheel /dist/ dist/
+ARG MASS_VERSION=0.0.0
 RUN uv pip install \
     --no-cache \
     "music-assistant@dist/music_assistant-${MASS_VERSION}-py3-none-any.whl"
@@ -138,7 +154,7 @@ COPY --from=builder /app /app
 RUN chmod 777 /app
 
 # Set some labels
-ARG MASS_VERSION
+ARG MASS_VERSION=0.0.0
 ARG TARGETPLATFORM
 LABEL \
     org.opencontainers.image.title="Music Assistant Server" \
