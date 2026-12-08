@@ -6,14 +6,16 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import aiohttp
+from music_assistant_models.config_entries import ConfigEntry, ConfigValueOption
 from music_assistant_models.enums import (
+    ConfigEntryType,
     ContentType,
     ImageType,
     MediaType,
     ProviderFeature,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError, RateLimited
 from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
@@ -26,19 +28,21 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.controllers.cache import use_cache
+from music_assistant.helpers.throttle_retry import ThrottlerManager, parse_retry_after
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import (
-        ConfigEntry,
-        ProviderConfig,
-    )
+    from music_assistant_models.config_entries import ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
     from music_assistant.models import ProviderInstanceType
 
 API_BASE: Final = "https://api.sr.se/api/v2"
+
+CONF_QUALITY: Final = "quality"
+AAC_TEMPLATE: Final = "5"
+HLS_TEMPLATE: Final = "10"
 
 # bound each request; the shared session's default timeout is too long for a metadata fetch
 HTTP_TIMEOUT: Final = aiohttp.ClientTimeout(total=10)
@@ -65,8 +69,19 @@ class SverigesRadio(MusicProvider):
         return None
 
     async def get_config_entries(self) -> tuple[ConfigEntry, ...]:
-        """Return Config entries to configure this provider (none required)."""
-        return ()
+        """Return the live stream quality setting."""
+        return (
+            ConfigEntry(
+                key=CONF_QUALITY,
+                type=ConfigEntryType.STRING,
+                default_value="standard",
+                options=[ConfigValueOption("standard"), ConfigValueOption("best")],
+            ),
+        )
+
+    async def handle_async_init(self) -> None:
+        """Initialize request throttling."""
+        self.throttler = ThrottlerManager(rate_limit=2, period=1)
 
     async def browse(self, path: str) -> Sequence[MediaItemType | BrowseFolder]:
         """List all Sveriges Radio stations."""
@@ -100,41 +115,89 @@ class SverigesRadio(MusicProvider):
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Get stream details for a radio station."""
-        # the live audio URL is already part of the cached channel list, so no extra request
-        channel = await self._get_channel(item_id)
-        url = (channel.get("liveaudio") or {}).get("url") if channel else None
+        url = None
+        stream_type = StreamType.HTTP
+        content_type = ContentType.MP3
+        if self.config.get_value(CONF_QUALITY) == "best":
+            for template in (AAC_TEMPLATE, HLS_TEMPLATE):
+                if url := await self._get_quality_url(item_id, template):
+                    content_type = ContentType.AAC
+                    stream_type = StreamType.HLS if template == HLS_TEMPLATE else StreamType.HTTP
+                    break
         if not url:
-            raise MediaNotFoundError(f"Radio station {item_id} has no live audio URL")
+            channel = await self._get_channel(item_id)
+            url = (channel.get("liveaudio") or {}).get("url") if channel else None
+            if not url:
+                raise MediaNotFoundError(f"Radio station {item_id} has no live audio URL")
         return StreamDetails(
             provider=self.domain,
             item_id=item_id,
             media_type=media_type,
-            stream_type=StreamType.HTTP,
+            stream_type=stream_type,
             path=url,
-            audio_format=AudioFormat(content_type=ContentType.MP3),
+            audio_format=AudioFormat(content_type=content_type),
             can_seek=False,
             allow_seek=False,
         )
 
+    @use_cache(3600)
+    async def _get_quality_url(self, item_id: str, template: str) -> str | None:
+        """Return a playable high-quality stream URL for this station when available."""
+        try:
+            channel = await self._get_channel(item_id, template)
+            url = (channel.get("liveaudio") or {}).get("url") if channel else None
+            if not url:
+                return None
+            # SR can redirect unavailable streams to an HTML page with HTTP status 200.
+            async with (
+                self.throttler.acquire(),
+                self.mass.http_session.head(
+                    url, allow_redirects=True, timeout=HTTP_TIMEOUT
+                ) as resp,
+            ):
+                self._check_response(resp)
+                mime = resp.content_type.lower()
+                if template == AAC_TEMPLATE and mime in ("audio/aac", "audio/aacp"):
+                    return str(url)
+                if template == HLS_TEMPLATE and "mpegurl" in mime:
+                    return str(resp.url)
+        except (aiohttp.ClientError, TimeoutError, ProviderUnavailableError) as err:
+            self.logger.debug("Quality template %s unavailable for %s: %s", template, item_id, err)
+        return None
+
+    def _check_response(self, response: aiohttp.ClientResponse) -> None:
+        """Respect the service's cooldown before accepting a response."""
+        if response.status == 429 or (response.status == 503 and "Retry-After" in response.headers):
+            delay = parse_retry_after(response.headers.get("Retry-After")) or 60
+            self.throttler.set_cooldown(delay)
+            raise RateLimited("Sveriges Radio requested a cooldown", backoff_time=delay)
+        response.raise_for_status()
+
     @use_cache(3600 * 24)  # Cache for 1 day
-    async def _get_channels(self) -> list[dict[str, Any]]:
+    async def _get_channels(self, template: str = "") -> list[dict[str, Any]]:
         """Fetch the full list of Sveriges Radio channels."""
         params = {"format": "json", "size": "500"}
+        if template:
+            params.update(liveaudiotemplateid=template, audioquality="hi")
         try:
-            async with self.mass.http_session.get(
-                f"{API_BASE}/channels", params=params, timeout=HTTP_TIMEOUT
-            ) as resp:
-                resp.raise_for_status()
+            async with (
+                self.throttler.acquire(),
+                self.mass.http_session.get(
+                    f"{API_BASE}/channels", params=params, timeout=HTTP_TIMEOUT
+                ) as resp,
+            ):
+                self._check_response(resp)
                 data = await resp.json()
         except (aiohttp.ClientError, TimeoutError, ValueError) as err:
             raise ProviderUnavailableError("Sveriges Radio API unavailable") from err
         channels: list[dict[str, Any]] = data.get("channels", [])
         return channels
 
-    async def _get_channel(self, channel_id: str) -> dict[str, Any] | None:
+    async def _get_channel(self, channel_id: str, template: str = "") -> dict[str, Any] | None:
         """Return the cached channel payload for an id, or None if unknown."""
+        channels = await self._get_channels(template) if template else await self._get_channels()
         return next(
-            (channel for channel in await self._get_channels() if str(channel["id"]) == channel_id),
+            (channel for channel in channels if str(channel["id"]) == channel_id),
             None,
         )
 

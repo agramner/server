@@ -1,4 +1,14 @@
 {
+  "config_entries": {
+    "quality": {
+      "label": "Stream quality",
+      "description": "Best available prefers high-quality AAC and uses the standard stream when unavailable.",
+      "options": {
+        "standard": "Standard",
+        "best": "Best available"
+      }
+    }
+  },
   "manifest": {
     "description": "Listen to Sweden’s public service radio — live national and local channels."
   }
