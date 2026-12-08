@@ -1,0 +1,7 @@
+FROM ghcr.io/music-assistant/server:2.10.15
+
+COPY music_assistant/providers/sverigesradio/__init__.py \
+     music_assistant/providers/sverigesradio/strings.json \
+     /app/venv/lib/python3.14/site-packages/music_assistant/providers/sverigesradio/
+COPY music_assistant/translations/en.json \
+     /app/venv/lib/python3.14/site-packages/music_assistant/translations/en.json
