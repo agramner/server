@@ -40,6 +40,10 @@ if TYPE_CHECKING:
 
 API_BASE: Final = "https://api.sr.se/api/v2"
 
+# SR publishes this Ogg FLAC stream separately from the live audio templates.
+P2_CHANNEL_ID: Final = "163"
+P2_FLAC_URL: Final = "https://live1.sr.se/p2-flac"
+
 CONF_QUALITY: Final = "quality"
 AAC_TEMPLATE: Final = "5"
 HLS_TEMPLATE: Final = "10"
@@ -75,7 +79,11 @@ class SverigesRadio(MusicProvider):
                 key=CONF_QUALITY,
                 type=ConfigEntryType.STRING,
                 default_value="standard",
-                options=[ConfigValueOption("standard"), ConfigValueOption("best")],
+                options=[
+                    ConfigValueOption("standard"),
+                    ConfigValueOption("best"),
+                    ConfigValueOption("lossless"),
+                ],
             ),
         )
 
@@ -117,11 +125,15 @@ class SverigesRadio(MusicProvider):
         """Get stream details for a radio station."""
         url = None
         stream_type = StreamType.HTTP
-        content_type = ContentType.MP3
-        if self.config.get_value(CONF_QUALITY) == "best":
+        audio_format = AudioFormat(content_type=ContentType.MP3)
+        quality = self.config.get_value(CONF_QUALITY)
+        if quality == "lossless" and item_id == P2_CHANNEL_ID and await self._p2_flac_available():
+            url = P2_FLAC_URL
+            audio_format = AudioFormat(content_type=ContentType.OGG, codec_type=ContentType.FLAC)
+        elif quality in ("best", "lossless"):
             for template in (AAC_TEMPLATE, HLS_TEMPLATE):
                 if url := await self._get_quality_url(item_id, template):
-                    content_type = ContentType.AAC
+                    audio_format = AudioFormat(content_type=ContentType.AAC)
                     stream_type = StreamType.HLS if template == HLS_TEMPLATE else StreamType.HTTP
                     break
         if not url:
@@ -135,7 +147,7 @@ class SverigesRadio(MusicProvider):
             media_type=media_type,
             stream_type=stream_type,
             path=url,
-            audio_format=AudioFormat(content_type=content_type),
+            audio_format=audio_format,
             can_seek=False,
             allow_seek=False,
         )
@@ -148,22 +160,34 @@ class SverigesRadio(MusicProvider):
             url = (channel.get("liveaudio") or {}).get("url") if channel else None
             if not url:
                 return None
-            # SR can redirect unavailable streams to an HTML page with HTTP status 200.
-            async with (
-                self.throttler.acquire(),
-                self.mass.http_session.head(
-                    url, allow_redirects=True, timeout=HTTP_TIMEOUT
-                ) as resp,
-            ):
-                self._check_response(resp)
-                mime = resp.content_type.lower()
-                if template == AAC_TEMPLATE and mime in ("audio/aac", "audio/aacp"):
-                    return str(url)
-                if template == HLS_TEMPLATE and "mpegurl" in mime:
-                    return str(resp.url)
+            mime, resolved_url = await self._probe_stream(url)
+            if template == AAC_TEMPLATE and mime in ("audio/aac", "audio/aacp"):
+                return str(url)
+            if template == HLS_TEMPLATE and "mpegurl" in mime:
+                return resolved_url
         except (aiohttp.ClientError, TimeoutError, ProviderUnavailableError) as err:
             self.logger.debug("Quality template %s unavailable for %s: %s", template, item_id, err)
         return None
+
+    @use_cache(3600)
+    async def _p2_flac_available(self) -> bool:
+        """Return whether SR's P2 lossless endpoint serves an Ogg stream."""
+        try:
+            mime, _ = await self._probe_stream(P2_FLAC_URL)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            self.logger.debug("P2 FLAC stream unavailable: %s", err)
+            return False
+        return mime in ("application/ogg", "audio/ogg")
+
+    async def _probe_stream(self, url: str) -> tuple[str, str]:
+        """Get the media type and URL after redirects."""
+        # SR can redirect unavailable streams to an HTML page with HTTP status 200.
+        async with (
+            self.throttler.acquire(),
+            self.mass.http_session.head(url, allow_redirects=True, timeout=HTTP_TIMEOUT) as resp,
+        ):
+            self._check_response(resp)
+            return resp.content_type.lower(), str(resp.url)
 
     def _check_response(self, response: aiohttp.ClientResponse) -> None:
         """Respect the service's cooldown before accepting a response."""

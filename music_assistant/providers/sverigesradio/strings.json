@@ -2,10 +2,11 @@
   "config_entries": {
     "quality": {
       "label": "Stream quality",
-      "description": "Best available prefers high-quality AAC and uses the standard stream when unavailable.",
+      "description": "If your preferred stream is unavailable, playback falls back to the next available quality. FLAC is currently available only on P2.",
       "options": {
         "standard": "Standard",
-        "best": "Best available"
+        "best": "Prefer high-quality AAC",
+        "lossless": "Prefer lossless FLAC"
       }
     }
   },
